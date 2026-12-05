@@ -45,7 +45,7 @@ resource "netbird_route" "toaster_town_exit" {
 resource "netbird_nameserver_group" "exit_node_dns" {
   count                  = var.enable_exit_node_dns ? 1 : 0
   name                   = "Exit Node Public DNS"
-  description            = "Public DNS resolvers for exit node traffic without local LAN DNS leaks"
+  description            = "Pi-hole ad/malware-blocking resolver on the toaster.town exit node (DoH upstream, gravity lists)"
   primary                = true
   domains                = []
   search_domains_enabled = false
@@ -53,10 +53,10 @@ resource "netbird_nameserver_group" "exit_node_dns" {
   groups                 = [for g in data.netbird_group.distribution : g.id]
 
   nameservers = [
-    for ip in var.dns_nameservers : {
-      ip      = ip
+    {
+      ip      = var.resolver_ip
       ns_type = "udp"
-      port    = 53
+      port    = var.resolver_port
     }
   ]
 }

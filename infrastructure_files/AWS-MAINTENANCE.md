@@ -19,7 +19,8 @@ This document describes operational and maintenance procedures for the self-host
   * Native Linux `netbird` client (`pkgs.netbird.io` apt repo, kernel WireGuard) enrolled as peer `toaster-town` in group `pi-fleet-exit`.
   * Runs with `--block-lan-access --disable-dns --disable-client-routes` (drops forwarded traffic to VPC `172.31.0.0/20` and Docker bridges `172.30.0.0/24`, `172.17.0.0/16`; leaves host DNS untouched).
   * EC2 Instance Metadata Service enforces `HttpTokens: required` and `HttpPutResponseHopLimit: 1` so forwarded exit-node packets cannot reach `169.254.169.254`.
-  * Exit node route (`toaster-town-exit`, `0.0.0.0/0`, `masquerade: true`, `skip_auto_apply: true`) and public DNS nameserver group (`1.1.1.1`, `1.0.0.1`) are managed declaratively via Terraform (`infrastructure_files/terraform/`).
+  * Exit node route (`toaster-town-exit`, `0.0.0.0/0`, `masquerade: true`, `skip_auto_apply: true`) and the ad/malware-blocking DNS nameserver group (Pi-hole on `100.65.138.149:5353`, see §4.3) are managed declaratively via Terraform (`infrastructure_files/terraform/`).
+  * Pi-hole v6 + dnsproxy DoH sidecar run as a Docker Compose override on the host, seeded and maintained by the `NetBirdDnsConvergeDocument` SSM document.
 * **Storage & Persistence**:
   * Root Volume: 20 GB gp3 (`DeleteOnTermination: false`).
   * Data Volume (`NetBirdDataVolume`): Dedicated 20 GB gp3 persistent volume mounted to `/mnt/netbird-data` (`LABEL=netbird-data` in `/etc/fstab`, `DeletionPolicy: Retain`).
@@ -129,6 +130,56 @@ export NB_PAT="<netbird-admin-pat>"   # never commit tokens
 terraform init
 terraform plan
 terraform apply
+```
+
+---
+
+## 4.3 Ad/Malware-Blocking DNS Resolver (Pi-hole)
+
+Peers in the DNS distribution group get a pushed nameserver pointing at the host's Pi-hole resolver, so
+exit-node (and plain mesh) traffic is filtered for ads, trackers, and malware:
+
+```
+peers --(NetBird DNS push)--> 100.65.138.149:5353 --> Pi-hole v6 (gravity: Hagezi Multi PRO + StevenBlack)
+                                                        |
+                                                        +--> dnsproxy :5053 --DoH--> security.cloudflare-dns.com (1.1.1.2/1.0.0.2 malware)
+                                                        +--> 1.1.1.2 / 1.0.0.2 plain fallback
+```
+
+- **Port 5353, not 53**: the host NetBird client's embedded resolver owns overlay port 53; Pi-hole is
+  published on the overlay IP at 5353 (DNS) and 8080 (web UI) only — never on the public interface.
+- **Gravity lists**: HaGeZi Multi PRO (`adblock/pro.txt`) + StevenBlack unified, seeded idempotently by
+  the DNS converge document; refreshed daily by `/etc/cron.daily/netbird-pihole-gravity` (plus the
+  container's built-in weekly cron). Note: Pi-hole v6 gravity silently drops adlist URLs containing `@`
+  (jsdelivr `@latest` links) — the template uses raw GitHub URLs for this reason.
+- **Web UI**: `http://100.65.138.149:8080/admin` (mesh peers only). The admin password is a
+  self-provisioned SSM `SecureString` at `/netbird/toaster-town/pihole-password`; retrieve it with
+  `aws ssm get-parameter --name /netbird/toaster-town/pihole-password --with-decryption`.
+- **Unblock a broken site**: add it to the allowlist in the web UI (or
+  `docker exec netbird-pihole pihole allowlist add <domain>`), no redeploy needed.
+- **Force a list refresh**: `docker exec netbird-pihole pihole -g`.
+- **Re-converge** (recreate/repair the resolver): run the stack's DNS document:
+
+```bash
+DOC_NAME=$(aws cloudformation describe-stack-resources \
+  --stack-name netbird-server \
+  --query "StackResources[?LogicalResourceId=='NetBirdDnsConvergeDocument'].PhysicalResourceId" \
+  --output text)
+aws ssm send-command --instance-ids <INSTANCE_ID> --document-name "$DOC_NAME"
+```
+
+### Verifying the resolver
+
+```bash
+# From a mesh peer: blocked domain returns 0.0.0.0, allowed domain returns an IP
+dig +short doubleclick.net        # 0.0.0.0
+dig +short example.com            # resolves
+
+# Direct against the resolver (mesh peer or host)
+dig -p 5353 @100.65.138.149 doubleclick.net +short   # 0.0.0.0
+
+# The public interface must NOT answer DNS
+dig +time=3 +tries=1 @<PUBLIC_IP> example.com +short # times out
 ```
 
 ---

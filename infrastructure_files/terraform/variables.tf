@@ -37,11 +37,17 @@ variable "setup_key_ssm_parameter_name" {
 variable "enable_exit_node_dns" {
   type        = bool
   default     = true
-  description = "Create a primary public DNS nameserver group to prevent DNS leaks when using the exit node."
+  description = "Create the primary ad/malware-blocking DNS nameserver group for exit-node peers."
 }
 
-variable "dns_nameservers" {
-  type        = list(string)
-  default     = ["1.1.1.1", "1.0.0.1"]
-  description = "Upstream UDP/53 resolvers pushed to peers when enable_exit_node_dns is true."
+variable "resolver_ip" {
+  type        = string
+  default     = "100.65.138.149"
+  description = "NetBird overlay IP of the toaster.town host running the Pi-hole resolver."
+}
+
+variable "resolver_port" {
+  type        = number
+  default     = 5353
+  description = "UDP/TCP port of the Pi-hole resolver on the host overlay IP (53 is owned by the host NetBird client's embedded resolver)."
 }
