@@ -13,7 +13,13 @@ This document describes operational and maintenance procedures for the self-host
   * TCP 443: HTTPS (Dashboard UI, REST API, gRPC HTTP/2, WebSocket relay).
   * UDP 3478: STUN NAT discovery.
   * UDP 49152–65535: Coturn TURN relay port range.
+  * UDP 51820: Direct WireGuard peer traffic for the host's exit node client.
   * Port 22: Closed. All shell access is managed via AWS Systems Manager (SSM).
+* **Exit Node & Hardening**:
+  * Native Linux `netbird` client (`pkgs.netbird.io` apt repo, kernel WireGuard) enrolled as peer `toaster-town` in group `pi-fleet-exit`.
+  * Runs with `--block-lan-access --disable-dns --disable-client-routes` (drops forwarded traffic to VPC `172.31.0.0/20` and Docker bridges `172.30.0.0/24`, `172.17.0.0/16`; leaves host DNS untouched).
+  * EC2 Instance Metadata Service enforces `HttpTokens: required` and `HttpPutResponseHopLimit: 1` so forwarded exit-node packets cannot reach `169.254.169.254`.
+  * Exit node route (`toaster-town-exit`, `0.0.0.0/0`, `masquerade: true`, `skip_auto_apply: true`) and public DNS nameserver group (`1.1.1.1`, `1.0.0.1`) are managed declaratively via Terraform (`infrastructure_files/terraform/`).
 * **Storage & Persistence**:
   * Root Volume: 20 GB gp3 (`DeleteOnTermination: false`).
   * Data Volume (`NetBirdDataVolume`): Dedicated 20 GB gp3 persistent volume mounted to `/mnt/netbird-data` (`LABEL=netbird-data` in `/etc/fstab`, `DeletionPolicy: Retain`).
@@ -72,28 +78,58 @@ docker compose restart
 
 ---
 
-## 4. Upgrading NetBird Containers
+## 4. Upgrading NetBird (Server & Exit Node Client)
 
-To update NetBird container images to the latest release:
+Use the CloudFormation-managed SSM Command Document (`ConvergeDocumentName` stack output) to idempotently update both the NetBird Docker server containers and the native `netbird` exit-node client:
 
-1. Connect to the instance via SSM.
-2. Navigate to Compose directory:
-   ```bash
-   cd /home/ubuntu/netbird/infrastructure_files
-   ```
-3. Pull updated container images:
-   ```bash
-   docker compose pull
-   ```
-4. Recreate containers with minimal interruption (~5-10s):
-   ```bash
-   docker compose up -d
-   ```
-5. Verify health:
-   ```bash
-   docker compose ps
-   curl -I https://localhost/ -H "Host: <DOMAIN_NAME>"
-   ```
+```bash
+DOC_NAME=$(aws cloudformation describe-stacks \
+  --stack-name netbird-server \
+  --query "Stacks[0].Outputs[?OutputKey=='ConvergeDocumentName'].OutputValue" \
+  --output text)
+
+INSTANCE_ID=$(aws cloudformation describe-stacks \
+  --stack-name netbird-server \
+  --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" \
+  --output text)
+
+aws ssm send-command \
+  --instance-ids "$INSTANCE_ID" \
+  --document-name "$DOC_NAME"
+```
+
+This runs `/var/log/netbird-converge.log` on the host, pulling updated `netbird-server` / `dashboard` images, upgrading the `netbird` apt package, reconciling exit-node sysctl parameters, and verifying client enrollment (`--block-lan-access --disable-dns --disable-client-routes`).
+
+---
+
+## 4.1 Using the Exit Node from Client Devices
+
+The `toaster-town-exit` route is configured with `skip_auto_apply = true` so clients opt in explicitly:
+
+```bash
+# List available exit nodes / networks
+netbird networks list
+
+# Route internet egress through toaster.town (AWS us-east-1)
+netbird networks select toaster-town-exit
+
+# Stop using the exit node
+netbird networks deselect toaster-town-exit
+```
+
+---
+
+## 4.2 Control-Plane Configuration as Code (Terraform)
+
+NetBird exit-node routing, setup key provisioning (stored as SSM Parameter Store `SecureString` `/netbird/toaster-town/setup-key`), and exit-node public DNS live in `infrastructure_files/terraform/`:
+
+```bash
+cd infrastructure_files/terraform
+export NB_PAT="<netbird-admin-pat>"   # never commit tokens
+terraform init
+terraform plan
+terraform apply
+```
 
 ---
 
