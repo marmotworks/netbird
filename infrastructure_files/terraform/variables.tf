@@ -34,20 +34,4 @@ variable "setup_key_ssm_parameter_name" {
   description = "SSM Parameter Store SecureString path storing the single-use setup key."
 }
 
-variable "enable_exit_node_dns" {
-  type        = bool
-  default     = true
-  description = "Create the primary ad/malware-blocking DNS nameserver group for exit-node peers."
-}
 
-variable "resolver_ip" {
-  type        = string
-  default     = "100.65.138.149"
-  description = "NetBird overlay IP of the toaster.town host running the Pi-hole resolver."
-}
-
-variable "resolver_port" {
-  type        = number
-  default     = 5353
-  description = "UDP/TCP port of the Pi-hole resolver on the host overlay IP (53 is owned by the host NetBird client's embedded resolver)."
-}

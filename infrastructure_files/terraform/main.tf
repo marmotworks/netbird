@@ -42,21 +42,7 @@ resource "netbird_route" "toaster_town_exit" {
   skip_auto_apply = true
 }
 
-resource "netbird_nameserver_group" "exit_node_dns" {
-  count                  = var.enable_exit_node_dns ? 1 : 0
-  name                   = "Exit Node Public DNS"
-  description            = "Pi-hole ad/malware-blocking resolver on the toaster.town exit node (DoH upstream, gravity lists)"
-  primary                = true
-  domains                = []
-  search_domains_enabled = false
-  enabled                = true
-  groups                 = [for g in data.netbird_group.distribution : g.id]
-
-  nameservers = [
-    {
-      ip      = var.resolver_ip
-      ns_type = "udp"
-      port    = var.resolver_port
-    }
-  ]
-}
+# DNS filtering is intentionally NOT a nameserver push: a push filters every mesh
+# peer regardless of exit-node selection. Filtering follows exit-node usage instead
+# via the exit node's port-53 hijack (see NetBirdDnsConvergeDocument), so peers only
+# reach Pi-hole while their traffic traverses the exit-node route.

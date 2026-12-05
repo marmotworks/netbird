@@ -19,8 +19,8 @@ This document describes operational and maintenance procedures for the self-host
   * Native Linux `netbird` client (`pkgs.netbird.io` apt repo, kernel WireGuard) enrolled as peer `toaster-town` in group `pi-fleet-exit`.
   * Runs with `--block-lan-access --disable-dns --disable-client-routes` (drops forwarded traffic to VPC `172.31.0.0/20` and Docker bridges `172.30.0.0/24`, `172.17.0.0/16`; leaves host DNS untouched).
   * EC2 Instance Metadata Service enforces `HttpTokens: required` and `HttpPutResponseHopLimit: 1` so forwarded exit-node packets cannot reach `169.254.169.254`.
-  * Exit node route (`toaster-town-exit`, `0.0.0.0/0`, `masquerade: true`, `skip_auto_apply: true`) and the ad/malware-blocking DNS nameserver group (Pi-hole on `100.65.138.149:5353`, see §4.3) are managed declaratively via Terraform (`infrastructure_files/terraform/`).
-  * Pi-hole v6 + dnsproxy DoH sidecar run as a Docker Compose override on the host, seeded and maintained by the `NetBirdDnsConvergeDocument` SSM document.
+  * Exit node route (`toaster-town-exit`, `0.0.0.0/0`, `masquerade: true`, `skip_auto_apply: true`) is managed declaratively via Terraform (`infrastructure_files/terraform/`). DNS filtering is deliberately **not** a nameserver push — a push filters every mesh peer regardless of exit-node selection; instead the exit node host hijacks peer port-53 egress to Pi-hole (see §4.3).
+  * Pi-hole v6 + dnsproxy DoH sidecar run as a Docker Compose override on the host, seeded and maintained by the `NetBirdDnsConvergeDocument` SSM document. The same document installs the port-53 DNAT hijack (`inet netbird_dns_hijack` nft table via `/usr/local/sbin/netbird-dns-hijack-apply` + `netbird-dns-hijack.service` systemd unit).
 * **Storage & Persistence**:
   * Root Volume: 20 GB gp3 (`DeleteOnTermination: false`).
   * Data Volume (`NetBirdDataVolume`): Dedicated 20 GB gp3 persistent volume mounted to `/mnt/netbird-data` (`LABEL=netbird-data` in `/etc/fstab`, `DeletionPolicy: Retain`).
@@ -136,29 +136,57 @@ terraform apply
 
 ## 4.3 Ad/Malware-Blocking DNS Resolver (Pi-hole)
 
-Peers in the DNS distribution group get a pushed nameserver pointing at the host's Pi-hole resolver, so
-exit-node (and plain mesh) traffic is filtered for ads, trackers, and malware:
+Filtering follows **exit-node usage**: while a peer's traffic traverses the exit-node route, its port-53
+egress arriving on the host's `wt0` interface is DNAT'd to the local Pi-hole resolver. A peer that is not
+using the exit node never reaches the resolver and keeps its ordinary DNS.
 
 ```
-peers --(NetBird DNS push)--> 100.65.138.149:5353 --> Pi-hole v6 (gravity: Hagezi Multi PRO + StevenBlack)
-                                                        |
-                                                        +--> dnsproxy :5053 --DoH--> security.cloudflare-dns.com (1.1.1.2/1.0.0.2 malware)
-                                                        +--> 1.1.1.2 / 1.0.0.2 plain fallback
+peer (exit node selected)                       host: netbird.toaster.town
+  dig doubleclick.net ──► tunnel (0.0.0.0/0) ──► wt0 ─ DNAT :53 ─► 100.65.138.149:5353 ─► Pi-hole v6
+peer (exit node NOT selected) ──► physical NIC ─► ordinary resolver (unfiltered)          (gravity: Hagezi Multi PRO + StevenBlack)
+                                                                                             |
+                                                                    +-- dnsproxy :5053 --DoH--> security.cloudflare-dns.com (1.1.1.2/1.0.0.2 malware)
+                                                                    +-- 1.1.1.2 / 1.0.0.2 plain fallback
 ```
 
+- **Hijack**: `nft add rule inet netbird_dns_hijack prerouting iifname "wt0" ... dport 53 dnat ip to <overlay>:5353`,
+  applied idempotently by `/usr/local/sbin/netbird-dns-hijack-apply` (flush-then-add) and re-applied at boot
+  by `netbird-dns-hijack.service`. Inspect with `nft list table inet netbird_dns_hijack`.
 - **Port 5353, not 53**: the host NetBird client's embedded resolver owns overlay port 53; Pi-hole is
   published on the overlay IP at 5353 (DNS) and 8080 (web UI) only — never on the public interface.
+- **Blocking mode**: `NXDOMAIN` (`dns.blocking.mode NX`), so filtered domains are genuinely unresolvable.
 - **Gravity lists**: HaGeZi Multi PRO (`adblock/pro.txt`) + StevenBlack unified, seeded idempotently by
   the DNS converge document; refreshed daily by `/etc/cron.daily/netbird-pihole-gravity` (plus the
   container's built-in weekly cron). Note: Pi-hole v6 gravity silently drops adlist URLs containing `@`
   (jsdelivr `@latest` links) — the template uses raw GitHub URLs for this reason.
-- **Web UI**: `http://100.65.138.149:8080/admin` (mesh peers only). The admin password is a
-  self-provisioned SSM `SecureString` at `/netbird/toaster-town/pihole-password`; retrieve it with
-  `aws ssm get-parameter --name /netbird/toaster-town/pihole-password --with-decryption`.
-- **Unblock a broken site**: add it to the allowlist in the web UI (or
-  `docker exec netbird-pihole pihole allowlist add <domain>`), no redeploy needed.
+
+### Pi-hole Web UI and admin password
+
+- **URL**: `http://100.65.138.149:8080/admin` — reachable only from NetBird mesh peers (the port is bound
+  to the overlay IP). Login is password-only (no username).
+- **Password retrieval**: the admin password is a self-provisioned SSM Parameter Store `SecureString`,
+  generated on the host during the first converge run and never committed or logged:
+
+  ```bash
+  aws ssm get-parameter \
+    --name /netbird/toaster-town/pihole-password \
+    --with-decryption \
+    --query Parameter.Value --output text
+  ```
+
+- **Password rotation**: set a new value in the SSM parameter and recreate the container so the
+  `FTLCONF_webserver_api_password` env takes effect, or change it in place:
+
+  ```bash
+  aws ssm put-parameter --name /netbird/toaster-town/pihole-password \
+    --type SecureString --value '<new-password>' --overwrite
+  docker exec netbird-pihole pihole setpassword '<new-password>'
+  ```
+
+- **Unblock a broken site**: add it to the allowlist in the web UI, or
+  `docker exec netbird-pihole pihole allowlist add <domain>`; no redeploy needed.
 - **Force a list refresh**: `docker exec netbird-pihole pihole -g`.
-- **Re-converge** (recreate/repair the resolver): run the stack's DNS document:
+- **Re-converge** (recreate/repair the resolver, hijack, and cron): run the stack's DNS document:
 
 ```bash
 DOC_NAME=$(aws cloudformation describe-stack-resources \
@@ -168,18 +196,33 @@ DOC_NAME=$(aws cloudformation describe-stack-resources \
 aws ssm send-command --instance-ids <INSTANCE_ID> --document-name "$DOC_NAME"
 ```
 
+### Known limitations
+
+- **On-link resolvers bypass the tunnel**: a peer whose system resolver is a directly-reachable device
+  (home router `192.168.x.1`, VPC resolver `172.31.0.2`) sends DNS over the physical interface, so those
+  queries are neither tunneled nor hijacked. Peers get filtering when their resolver is a tunneled
+  destination (public resolver IPs, or the overlay resolver). Verify with
+  `route get <resolver-ip>` — interface `utun*` means tunneled, physical NIC means bypassed.
+- **Encrypted DNS bypasses**: DoH/DoT clients (port 443/853) are not intercepted; only plaintext port 53 is.
+- Peers not using the exit node are intentionally unfiltered.
+
 ### Verifying the resolver
 
 ```bash
-# From a mesh peer: blocked domain returns 0.0.0.0, allowed domain returns an IP
-dig +short doubleclick.net        # 0.0.0.0
-dig +short example.com            # resolves
+# Exit node ON (netbird networks select toaster-town-exit), tunneled resolver:
+dig @1.1.1.1 doubleclick.net    # NXDOMAIN (hijacked to Pi-hole)
+dig @1.1.1.1 google.com         # resolves
+curl -s https://api.ipify.org   # 98.89.228.251 (egress via exit node)
 
-# Direct against the resolver (mesh peer or host)
-dig -p 5353 @100.65.138.149 doubleclick.net +short   # 0.0.0.0
+# Exit node OFF (netbird networks deselect toaster-town-exit):
+dig @1.1.1.1 doubleclick.net    # resolves (direct, unfiltered)
+dig @1.1.1.1 google.com         # resolves
 
-# The public interface must NOT answer DNS
-dig +time=3 +tries=1 @<PUBLIC_IP> example.com +short # times out
+# Direct against the resolver from a mesh peer or the host:
+dig -p 5353 @100.65.138.149 doubleclick.net   # NXDOMAIN
+
+# The public interface must NOT answer DNS:
+dig +time=3 +tries=1 @<PUBLIC_IP> example.com # times out
 ```
 
 ---

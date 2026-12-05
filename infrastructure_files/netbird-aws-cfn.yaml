@@ -492,6 +492,40 @@ Resources:
                   cd "$COMPOSE_DIR"
                   docker compose up -d
 
+                  # Exit-node DNS hijack: peer port-53 egress arriving on wt0 is DNAT'd to the
+                  # Pi-hole resolver, so ad/malware filtering follows exit-node usage instead of
+                  # a global nameserver push (which would also filter peers not using the exit).
+                  mkdir -p /usr/local/sbin
+                  cat > /usr/local/sbin/netbird-dns-hijack-apply <<APPLY
+                  #!/usr/bin/env bash
+                  # Idempotent: flush the chain before adding the DNAT rule so repeated
+                  # applies (converge doc, boot unit, manual run) never duplicate it.
+                  set -euo pipefail
+                  nft list table inet netbird_dns_hijack >/dev/null 2>&1 || nft add table inet netbird_dns_hijack
+                  nft list chain inet netbird_dns_hijack prerouting >/dev/null 2>&1 || nft add chain inet netbird_dns_hijack prerouting '{ type nat hook prerouting priority dstnat; policy accept; }'
+                  nft flush chain inet netbird_dns_hijack prerouting
+                  nft add rule inet netbird_dns_hijack prerouting iifname "wt0" meta l4proto '{ udp, tcp }' th dport 53 dnat ip to ${OVERLAY_IP}:5353
+                  APPLY
+                  chmod +x /usr/local/sbin/netbird-dns-hijack-apply
+
+                  cat > /etc/systemd/system/netbird-dns-hijack.service <<'UNIT'
+                  [Unit]
+                  Description=NetBird exit-node DNS hijack (peer port 53 -> Pi-hole resolver)
+                  After=network-online.target netbird.service
+                  Wants=network-online.target
+
+                  [Service]
+                  Type=oneshot
+                  ExecStart=/usr/local/sbin/netbird-dns-hijack-apply
+                  RemainAfterExit=yes
+
+                  [Install]
+                  WantedBy=multi-user.target
+                  UNIT
+                  systemctl daemon-reload
+                  systemctl enable --now netbird-dns-hijack.service >/dev/null 2>&1 || true
+                  /usr/local/sbin/netbird-dns-hijack-apply
+
                   for i in $(seq 1 60); do
                     [ -f "$DB" ] && break
                     sleep 2
@@ -523,6 +557,13 @@ Resources:
 
                   docker exec netbird-pihole pihole -g
 
+                  # Block with NXDOMAIN so filtered domains are genuinely unresolvable.
+                  BLOCKING_MODE="$(docker exec netbird-pihole pihole-FTL --config dns.blocking.mode 2>/dev/null || true)"
+                  if [ "$BLOCKING_MODE" != "NX" ]; then
+                    docker exec netbird-pihole pihole-FTL --config dns.blocking.mode NX
+                    docker exec netbird-pihole pihole restartdns >/dev/null 2>&1 || true
+                  fi
+
                   # Daily gravity refresh on top of the container's built-in weekly cron.
                   cat > /etc/cron.daily/netbird-pihole-gravity <<'EOF'
                   #!/bin/bash
@@ -532,9 +573,10 @@ Resources:
 
                   echo "=== Verification ==="
                   docker compose ps pihole dnsproxy
+                  nft list table inet netbird_dns_hijack | head -8
                   sleep 5
-                  echo "--- blocked domain (expect 0.0.0.0) ---"
-                  dig -p 5353 +time=2 +tries=1 "@${OVERLAY_IP}" doubleclick.net +short || true
+                  echo "--- blocked domain (expect NXDOMAIN) ---"
+                  dig -p 5353 +time=2 +tries=1 "@${OVERLAY_IP}" doubleclick.net 2>&1 | grep -E 'status:' || true
                   echo "--- allowed domain (expect IP) ---"
                   dig -p 5353 +time=2 +tries=1 "@${OVERLAY_IP}" example.com +short || true
                   echo "--- web UI status ---"

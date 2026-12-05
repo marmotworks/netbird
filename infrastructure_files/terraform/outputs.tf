@@ -18,7 +18,4 @@ output "setup_key_ssm_parameter_name" {
   value       = aws_ssm_parameter.toaster_town_setup_key.name
 }
 
-output "exit_node_dns_group_id" {
-  description = "NetBird nameserver group ID for exit-node public DNS."
-  value       = var.enable_exit_node_dns ? netbird_nameserver_group.exit_node_dns[0].id : null
-}
+
