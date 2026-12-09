@@ -19,6 +19,7 @@ This document describes operational and maintenance procedures for the self-host
   * Native Linux `netbird` client (`pkgs.netbird.io` apt repo, kernel WireGuard) enrolled as peer `toaster-town` in group `pi-fleet-exit`.
   * Runs with `--block-lan-access --disable-dns --disable-client-routes` (drops forwarded traffic to VPC `172.31.0.0/20` and Docker bridges `172.30.0.0/24`, `172.17.0.0/16`; leaves host DNS untouched).
   * EC2 Instance Metadata Service enforces `HttpTokens: required` and `HttpPutResponseHopLimit: 1` so forwarded exit-node packets cannot reach `169.254.169.254`.
+  * `SourceDestCheck` is disabled on the instance via `aws ec2 modify-instance-attribute --instance-id <ID> --source-dest-check Value=false`. It cannot be declared in the CloudFormation template: `AWS::EC2::Instance` has no such property (`DisableSourceDestCheck` exists only on Launch Templates/ASGs and fails template validation), and any future instance replacement must re-apply it. With `masquerade: true` on the exit route, exit traffic still functions even if the attribute reverts to `true` (return packets then address the instance itself).
   * Exit node route (`toaster-town-exit`, `0.0.0.0/0`, `masquerade: true`, `skip_auto_apply: true`) is managed declaratively via Terraform (`infrastructure_files/terraform/`). DNS filtering is deliberately **not** a nameserver push — a push filters every mesh peer regardless of exit-node selection; instead the exit node host hijacks peer port-53 egress to Pi-hole (see §4.3).
   * Pi-hole v6 + dnsproxy DoH sidecar run as a Docker Compose override on the host, seeded and maintained by the `NetBirdDnsConvergeDocument` SSM document. The same document installs the port-53 DNAT hijack (`inet netbird_dns_hijack` nft table via `/usr/local/sbin/netbird-dns-hijack-apply` + `netbird-dns-hijack.service` systemd unit).
 * **Storage & Persistence**:
@@ -158,7 +159,9 @@ peer (exit node NOT selected) ──► physical NIC ─► ordinary resolver (u
 - **Gravity lists**: HaGeZi Multi PRO (`adblock/pro.txt`) + StevenBlack unified, seeded idempotently by
   the DNS converge document; refreshed daily by `/etc/cron.daily/netbird-pihole-gravity` (plus the
   container's built-in weekly cron). Note: Pi-hole v6 gravity silently drops adlist URLs containing `@`
-  (jsdelivr `@latest` links) — the template uses raw GitHub URLs for this reason.
+  (jsdelivr `@latest` links) — the template uses raw GitHub URLs for this reason. Coverage note: the two
+  seeded lists do **not** block dynamic-DNS domains (zero `no-ip`/`noip` entries in gravity as of 2026-12-09);
+  HaGeZi's `native/dyndns.txt` list adds that coverage if wanted.
 
 ### Pi-hole Web UI and admin password
 
