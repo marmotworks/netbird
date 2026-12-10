@@ -84,7 +84,7 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
       Policies:
-        - PolicyName: NetBirdSSMSetupKeyRead
+        - PolicyName: NetBirdSSMParameters
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
@@ -95,7 +95,7 @@ Resources:
               - Effect: Allow
                 Action:
                   - ssm:PutParameter
-                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/netbird/toaster-town/pihole-password"
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/netbird/toaster-town/adguard-password"
               - Effect: Allow
                 Action:
                   - kms:Decrypt
@@ -258,7 +258,7 @@ Resources:
           Value: !Sub "${AWS::StackName}-host-converge"
       Content:
         schemaVersion: '2.2'
-        description: Idempotently update NetBird server containers and configure the host as a NetBird exit node.
+        description: Idempotently update NetBird server, exit-node client, AdGuard Home DNS resolver, and port-53 DNS hijack.
         parameters:
           DomainName:
             type: String
@@ -271,11 +271,19 @@ Resources:
           SetupKeyParameterName:
             type: String
             default: /netbird/toaster-town/setup-key
-            description: SSM Parameter Store SecureString containing the NetBird setup key
+            description: SSM SecureString containing a NetBird setup key (used only if peer is not yet enrolled)
+          AdGuardPasswordParameterName:
+            type: String
+            default: /netbird/toaster-town/adguard-password
+            description: SSM SecureString holding the AdGuard Home web admin password (self-provisioned on first run)
+          AdGuardImageTag:
+            type: String
+            default: v1.0.2
+            description: Pinned adguard/adguardhome Docker image tag
           AwsRegion:
             type: String
             default: !Ref AWS::Region
-            description: AWS region hosting the SSM parameter
+            description: AWS region hosting SSM parameters
         mainSteps:
           - action: aws:runShellScript
             name: ConvergeNetBirdHost
@@ -284,12 +292,18 @@ Resources:
                 - |
                   #!/usr/bin/env bash
                   set -euo pipefail
+                  export HOME=/root
                   exec > >(tee -a /var/log/netbird-converge.log) 2>&1
 
                   DOMAIN_NAME="{{ DomainName }}"
                   PEER_HOSTNAME="{{ PeerHostname }}"
                   SETUP_KEY_PARAM="{{ SetupKeyParameterName }}"
+                  ADGUARD_PASS_PARAM="{{ AdGuardPasswordParameterName }}"
+                  ADGUARD_TAG="{{ AdGuardImageTag }}"
                   AWS_REGION="{{ AwsRegion }}"
+                  COMPOSE_DIR="/home/ubuntu/netbird/infrastructure_files"
+                  ADGUARD_DATA="/mnt/netbird-data/adguard"
+                  ADGUARD_CONF="$ADGUARD_DATA/conf/AdGuardHome.yaml"
                   KEY_FILE="/run/netbird/setup-key"
                   KEYRING_PATH="/etc/apt/keyrings/netbird.asc"
                   KEYRING_SHA256="6bd434c07e7c3a71211de79ca287e93b45deadedc4b74f1a2e83e11abe6e0bf5"
@@ -303,13 +317,12 @@ Resources:
                     sleep 3
                   done
 
-                  # 1. Update NetBird server containers (idempotent pull + recreate only on digest change)
-                  cd /home/ubuntu/netbird/infrastructure_files
-                  echo "[1/4] Updating NetBird server containers..."
+                  # 1. Update NetBird server containers
+                  cd "$COMPOSE_DIR"
+                  echo "[1/5] Updating NetBird server containers..."
                   docker compose pull --quiet
                   docker compose up -d
 
-                  # Wait briefly for management endpoint to answer locally before client enrollment
                   for i in $(seq 1 30); do
                     if curl -skf -H "Host: ${DOMAIN_NAME}" https://127.0.0.1/ >/dev/null 2>&1; then
                       break
@@ -317,8 +330,8 @@ Resources:
                     sleep 2
                   done
 
-                  # 2. Configure exit-node kernel forwarding sysctls persistently
-                  echo "[2/4] Configuring exit-node sysctl parameters..."
+                  # 2. Configure exit-node kernel forwarding sysctls
+                  echo "[2/5] Configuring exit-node sysctls..."
                   cat <<'EOF' > /etc/sysctl.d/99-netbird-exit-node.conf
                   net.ipv4.ip_forward = 1
                   net.ipv4.conf.all.rp_filter = 2
@@ -326,8 +339,8 @@ Resources:
                   EOF
                   sysctl --system >/dev/null
 
-                  # 3. Install or upgrade native NetBird client from official apt repo
-                  echo "[3/4] Installing/upgrading native NetBird client..."
+                  # 3. Install/upgrade native NetBird client + helper deps
+                  echo "[3/5] Installing/upgrading native NetBird client..."
                   export DEBIAN_FRONTEND=noninteractive
                   install -d -m 0755 /etc/apt/keyrings
                   if [ ! -f "$KEYRING_PATH" ] || ! echo "${KEYRING_SHA256}  ${KEYRING_PATH}" | sha256sum -c - >/dev/null 2>&1; then
@@ -345,7 +358,7 @@ Resources:
                   EOF
 
                   apt-get update -qq
-                  apt-get install -y -qq netbird python3-boto3
+                  apt-get install -y -qq netbird python3-boto3 python3-bcrypt
 
                   if ! systemctl is-enabled --quiet netbird 2>/dev/null; then
                     netbird service install >/dev/null 2>&1 || true
@@ -354,10 +367,10 @@ Resources:
                   systemctl start netbird
 
                   # 4. Enroll or reconcile NetBird client as hardened exit node
-                  echo "[4/4] Reconciling NetBird client exit-node enrollment..."
+                  echo "[4/5] Reconciling NetBird exit-node enrollment..."
                   CURRENT_IP=$(netbird status --json 2>/dev/null | jq -r '.netbirdIp // ""' || true)
                   if [ -z "$CURRENT_IP" ]; then
-                    echo "Peer not enrolled yet; fetching setup key from SSM Parameter Store (${SETUP_KEY_PARAM})..."
+                    echo "Peer not enrolled yet; fetching setup key from SSM (${SETUP_KEY_PARAM})..."
                     install -d -m 0700 /run/netbird
                     python3 - "$AWS_REGION" "$SETUP_KEY_PARAM" "$KEY_FILE" <<'PY'
                   import os, sys, boto3
@@ -386,131 +399,130 @@ Resources:
                       --disable-client-routes
                   fi
 
-                  echo "=== Verification ==="
-                  docker compose ps
-                  netbird version
-                  netbird status
-                  echo "=== Convergence complete at $(date -u +%FT%TZ) ==="
+                  OVERLAY_IP=$(netbird status --json 2>/dev/null | jq -r '.netbirdIp // "" | split("/")[0]')
+                  [ -n "$OVERLAY_IP" ] || { echo "Failed to determine NetBird overlay IP"; exit 1; }
+                  echo "Detected overlay IP: ${OVERLAY_IP}"
 
-  NetBirdDnsConvergeDocument:
-    Type: AWS::SSM::Document
-    Properties:
-      DocumentType: Command
-      DocumentFormat: YAML
-      UpdateMethod: NewVersion
-      Tags:
-        - Key: Name
-          Value: !Sub "${AWS::StackName}-dns-converge"
-      Content:
-        schemaVersion: '2.2'
-        description: Idempotently deploy the Pi-hole ad/malware-blocking DNS resolver (DoH upstream via dnsproxy) for NetBird exit-node peers.
-        parameters:
-          OverlayIP:
-            type: String
-            default: '100.65.138.149'
-            description: NetBird overlay IP of this host; DNS and web UI bind only here
-          PasswordParameterName:
-            type: String
-            default: /netbird/toaster-town/pihole-password
-            description: SSM SecureString holding the Pi-hole web admin password (self-provisioned on first run)
-          AwsRegion:
-            type: String
-            default: !Ref AWS::Region
-            description: AWS region hosting the SSM parameter
-        mainSteps:
-          - action: aws:runShellScript
-            name: ConvergeNetBirdDns
-            inputs:
-              runCommand:
-                - |
-                  #!/usr/bin/env bash
-                  set -euo pipefail
-                  exec > >(tee -a /var/log/netbird-dns-converge.log) 2>&1
+                  # 5. Deploy AdGuard Home DNS resolver + exit-node port-53 hijack
+                  echo "[5/5] Converging AdGuard Home resolver and DNS hijack..."
+                  install -d -m 0700 "$ADGUARD_DATA/conf" "$ADGUARD_DATA/work"
 
-                  OVERLAY_IP="{{ OverlayIP }}"
-                  PASS_PARAM="{{ PasswordParameterName }}"
-                  AWS_REGION="{{ AwsRegion }}"
-                  COMPOSE_DIR="/home/ubuntu/netbird/infrastructure_files"
-                  PIHOLE_DATA="/mnt/netbird-data/pihole"
-                  DB="$PIHOLE_DATA/pihole/gravity.db"
-                  # Pi-hole v6 gravity silently drops adlist URLs containing "@" (e.g. jsdelivr @latest); use raw GitHub.
-                  HAGEZI_URL="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt"
-                  STEVENBLACK_URL="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
-
-                  echo "=== Converging NetBird DNS resolver at $(date -u +%FT%TZ) ==="
-
-                  mkdir -p "$PIHOLE_DATA/pihole" "$PIHOLE_DATA/dnsmasq.d"
-
-                  # Fetch (or self-provision on first run) the web admin password; never logged.
-                  PASS="$(python3 - "$AWS_REGION" "$PASS_PARAM" <<'PY'
-                  import sys, secrets, base64, boto3
+                  # Bootstrap AdGuardHome.yaml once so Web UI allowlists/edits persist across upgrades.
+                  BOOTSTRAPPED=0
+                  if [ ! -f "$ADGUARD_CONF" ]; then
+                    BOOTSTRAPPED=1
+                    echo "Bootstrapping ${ADGUARD_CONF} (bcrypt admin hash from SSM ${ADGUARD_PASS_PARAM})..."
+                    BCRYPT_HASH="$(python3 - "$AWS_REGION" "$ADGUARD_PASS_PARAM" <<'PY'
+                  import base64, secrets, sys, bcrypt, boto3
                   region, name = sys.argv[1], sys.argv[2]
                   ssm = boto3.client("ssm", region_name=region)
                   try:
-                      print(ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"].strip())
+                      pw = ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"].strip()
                   except ssm.exceptions.ParameterNotFound:
-                      val = base64.urlsafe_b64encode(secrets.token_bytes(24)).decode()
+                      pw = base64.urlsafe_b64encode(secrets.token_bytes(24)).decode()
                       ssm.put_parameter(
                           Name=name,
-                          Value=val,
+                          Value=pw,
                           Type="SecureString",
-                          Description="Pi-hole web admin password for toaster.town exit node",
+                          Description="AdGuard Home web admin password for toaster.town exit node",
                       )
-                      print(val)
+                  print(bcrypt.hashpw(pw.encode("utf-8"), bcrypt.gensalt(rounds=10)).decode("utf-8"))
                   PY
-                  )"
+                    )"
 
-                  # Compose override auto-merges with the generated NetBird stack file and
-                  # survives getting-started.sh regeneration. Ports bind to the overlay IP
-                  # only, so DNS/web never face the public interface. DNS uses 5353 because
-                  # the host NetBird client's embedded resolver owns overlay port 53.
+                    umask 077
+                    cat > "$ADGUARD_CONF" <<YAML
+                  http:
+                    address: 0.0.0.0:80
+                    session_ttl: 720h
+                  users:
+                    - name: admin
+                      password: '${BCRYPT_HASH}'
+                  auth_attempts: 5
+                  block_auth_min: 15
+                  dns:
+                    bind_hosts:
+                      - 0.0.0.0
+                    port: 53
+                    ratelimit: 0
+                    refuse_any: true
+                    upstream_dns:
+                      - https://security.cloudflare-dns.com/dns-query
+                    fallback_dns:
+                      - 1.1.1.2
+                      - 1.0.0.2
+                    bootstrap_dns:
+                      - 1.1.1.2
+                      - 1.0.0.2
+                    use_private_ptr_resolvers: false
+                  filtering:
+                    protection_enabled: true
+                    filtering_enabled: true
+                    blocking_mode: nxdomain
+                    blocked_response_ttl: 10
+                    filters_update_interval: 24
+                  filters:
+                    - enabled: true
+                      url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+                      name: AdGuard DNS filter
+                      id: 1
+                    - enabled: true
+                      url: https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt
+                      name: HaGeZi Multi PRO
+                      id: 2
+                  schema_version: 29
+                  YAML
+                    umask 022
+                  fi
+
+                  # Compose override binds DNS (5353, avoiding host NetBird client :53) and Web UI (8080)
+                  # strictly to the overlay IP; never exposed on the public interface.
                   cat > "$COMPOSE_DIR/docker-compose.override.yml" <<YAML
                   services:
-                    pihole:
-                      image: pihole/pihole:latest
-                      container_name: netbird-pihole
+                    adguardhome:
+                      image: adguard/adguardhome:${ADGUARD_TAG}
+                      container_name: netbird-adguardhome
                       restart: unless-stopped
                       ports:
                         - "${OVERLAY_IP}:5353:53/tcp"
                         - "${OVERLAY_IP}:5353:53/udp"
                         - "${OVERLAY_IP}:8080:80/tcp"
-                      environment:
-                        TZ: "UTC"
-                        FTLCONF_dns_listeningMode: "ALL"
-                        FTLCONF_dns_upstreams: "dnsproxy#5053;1.1.1.2;1.0.0.2"
-                        FTLCONF_webserver_api_password: "${PASS}"
                       volumes:
-                        - ${PIHOLE_DATA}/pihole:/etc/pihole
-                        - ${PIHOLE_DATA}/dnsmasq.d:/etc/dnsmasq.d
-                    dnsproxy:
-                      image: adguard/dnsproxy:latest
-                      container_name: netbird-dnsproxy
-                      restart: unless-stopped
-                      command: ["-l", "0.0.0.0", "-p", "5053", "-u", "https://security.cloudflare-dns.com/dns-query", "-b", "1.1.1.1"]
+                        - ${ADGUARD_DATA}/work:/opt/adguardhome/work
+                        - ${ADGUARD_DATA}/conf:/opt/adguardhome/conf
                   YAML
 
                   cd "$COMPOSE_DIR"
-                  docker compose up -d
+                  docker compose up -d --remove-orphans
+                  if [ "$BOOTSTRAPPED" -eq 1 ]; then
+                    docker compose restart adguardhome
+                  fi
 
-                  # Exit-node DNS hijack: peer port-53 egress arriving on wt0 is DNAT'd to the
-                  # Pi-hole resolver, so ad/malware filtering follows exit-node usage instead of
-                  # a global nameserver push (which would also filter peers not using the exit).
-                  mkdir -p /usr/local/sbin
+                  # Exit-node DNS hijack: DNAT IPv4 port-53 on wt0 to AdGuard Home; reject IPv6
+                  # port-53 on wt0 so dual-stack clients fall back cleanly to filtered IPv4 DNS.
+                  install -d -m 0755 /usr/local/sbin
                   cat > /usr/local/sbin/netbird-dns-hijack-apply <<APPLY
                   #!/usr/bin/env bash
-                  # Idempotent: flush the chain before adding the DNAT rule so repeated
-                  # applies (converge doc, boot unit, manual run) never duplicate it.
                   set -euo pipefail
-                  nft list table inet netbird_dns_hijack >/dev/null 2>&1 || nft add table inet netbird_dns_hijack
-                  nft list chain inet netbird_dns_hijack prerouting >/dev/null 2>&1 || nft add chain inet netbird_dns_hijack prerouting '{ type nat hook prerouting priority dstnat; policy accept; }'
-                  nft flush chain inet netbird_dns_hijack prerouting
-                  nft add rule inet netbird_dns_hijack prerouting iifname "wt0" meta l4proto '{ udp, tcp }' th dport 53 dnat ip to ${OVERLAY_IP}:5353
+                  nft delete table inet netbird_dns_hijack 2>/dev/null || true
+                  nft -f - <<'NFT'
+                  table inet netbird_dns_hijack {
+                    chain prerouting {
+                      type nat hook prerouting priority dstnat; policy accept;
+                      iifname "wt0" meta l4proto { udp, tcp } th dport 53 dnat ip to ${OVERLAY_IP}:5353
+                    }
+                    chain forward {
+                      type filter hook forward priority filter - 10; policy accept;
+                      iifname "wt0" meta nfproto ipv6 meta l4proto { udp, tcp } th dport 53 reject
+                    }
+                  }
+                  NFT
                   APPLY
-                  chmod +x /usr/local/sbin/netbird-dns-hijack-apply
+                  chmod 0755 /usr/local/sbin/netbird-dns-hijack-apply
 
                   cat > /etc/systemd/system/netbird-dns-hijack.service <<'UNIT'
                   [Unit]
-                  Description=NetBird exit-node DNS hijack (peer port 53 -> Pi-hole resolver)
+                  Description=NetBird exit-node DNS hijack (wt0 port 53 -> AdGuard Home)
                   After=network-online.target netbird.service
                   Wants=network-online.target
 
@@ -523,65 +535,26 @@ Resources:
                   WantedBy=multi-user.target
                   UNIT
                   systemctl daemon-reload
-                  systemctl enable --now netbird-dns-hijack.service >/dev/null 2>&1 || true
-                  /usr/local/sbin/netbird-dns-hijack-apply
-
-                  for i in $(seq 1 60); do
-                    [ -f "$DB" ] && break
-                    sleep 2
-                  done
-                  [ -f "$DB" ] || { echo "gravity.db was not created"; exit 1; }
-
-                  # Seed gravity adlists idempotently (Hagezi Multi PRO + StevenBlack unified).
-                  python3 - "$DB" "$HAGEZI_URL" "$STEVENBLACK_URL" <<'PY'
-                  import sqlite3, sys, time
-                  db_path, *urls = sys.argv[1:]
-                  con = sqlite3.connect(db_path)
-                  cols = [r[1] for r in con.execute("PRAGMA table_info(adlist)")]
-                  now = int(time.time())
-                  for url in urls:
-                      values = {"address": url, "enabled": 1}
-                      if "timestamp" in cols:
-                          values["timestamp"] = now
-                      if "comment" in cols:
-                          values["comment"] = "seeded by netbird-dns-converge"
-                      columns = ", ".join(values.keys())
-                      placeholders = ", ".join(":" + k for k in values)
-                      con.execute(
-                          f"INSERT OR IGNORE INTO adlist ({columns}) VALUES ({placeholders})",
-                          values,
-                      )
-                  con.commit()
-                  print("gravity adlists:", con.execute("SELECT COUNT(*) FROM adlist").fetchone()[0])
-                  PY
-
-                  docker exec netbird-pihole pihole -g
-
-                  # Block with NXDOMAIN so filtered domains are genuinely unresolvable.
-                  BLOCKING_MODE="$(docker exec netbird-pihole pihole-FTL --config dns.blocking.mode 2>/dev/null || true)"
-                  if [ "$BLOCKING_MODE" != "NX" ]; then
-                    docker exec netbird-pihole pihole-FTL --config dns.blocking.mode NX
-                    docker exec netbird-pihole pihole restartdns >/dev/null 2>&1 || true
-                  fi
-
-                  # Daily gravity refresh on top of the container's built-in weekly cron.
-                  cat > /etc/cron.daily/netbird-pihole-gravity <<'EOF'
-                  #!/bin/bash
-                  docker exec netbird-pihole pihole -g >/dev/null 2>&1 || true
-                  EOF
-                  chmod +x /etc/cron.daily/netbird-pihole-gravity
+                  systemctl enable netbird-dns-hijack.service >/dev/null 2>&1 || true
+                  systemctl restart netbird-dns-hijack.service
 
                   echo "=== Verification ==="
-                  docker compose ps pihole dnsproxy
-                  nft list table inet netbird_dns_hijack | head -8
-                  sleep 5
+                  docker compose ps
+                  netbird version
+                  nft list table inet netbird_dns_hijack
+                  for i in $(seq 1 20); do
+                    if dig -p 5353 +time=2 +tries=1 "@${OVERLAY_IP}" doubleclick.net 2>&1 | grep -q 'NXDOMAIN'; then
+                      break
+                    fi
+                    sleep 2
+                  done
                   echo "--- blocked domain (expect NXDOMAIN) ---"
                   dig -p 5353 +time=2 +tries=1 "@${OVERLAY_IP}" doubleclick.net 2>&1 | grep -E 'status:' || true
                   echo "--- allowed domain (expect IP) ---"
-                  dig -p 5353 +time=2 +tries=1 "@${OVERLAY_IP}" example.com +short || true
+                  dig -p 5353 +time=2 +tries=1 "@${OVERLAY_IP}" google.com +short | head -2 || true
                   echo "--- web UI status ---"
-                  curl -s -o /dev/null -w '%{http_code}\n' "http://${OVERLAY_IP}:8080/admin/" || true
-                  echo "=== DNS convergence complete at $(date -u +%FT%TZ) ==="
+                  curl -s -o /dev/null -w '%{http_code}\n' "http://${OVERLAY_IP}:8080/" || true
+                  echo "=== Convergence complete at $(date -u +%FT%TZ) ==="
 
 Outputs:
   DashboardURL:
@@ -597,5 +570,5 @@ Outputs:
     Description: Dedicated Persistent EBS Volume ID
     Value: !Ref NetBirdDataVolume
   ConvergeDocumentName:
-    Description: SSM Command Document for updating NetBird and converging the exit node
+    Description: SSM Command Document for updating NetBird, exit node, AdGuard Home DNS, and DNS hijack
     Value: !Ref NetBirdHostConvergeDocument
